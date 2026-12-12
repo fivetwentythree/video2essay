@@ -28,6 +28,8 @@ GitHub Actions tests, builds, and deploys the site to GitHub Pages whenever `mai
 
 Vite uses relative asset paths so the site works under the repository's `/video2essay/` path. Video links use `?v=VIDEO_ID`, which supports refreshing and sharing on static hosting.
 
-## Captions
+## Captions & optional in-browser transcription
 
 Captions are fetched in the browser from public third-party providers and cached locally in IndexedDB. Provider availability and rate limits can affect automatic fetching. Local `.vtt` and `.srt` uploads are supported when captions cannot be fetched, and can also be used in the standalone reader. Text cleanup and paragraph breaking use deterministic rules.
+
+Optionally, you can run local speech-to-text entirely inside the browser via [`@huggingface/transformers`](https://huggingface.co/docs/transformers.js) (`onnx-community/moonshine-tiny-ONNX`, configured via `ASR_MODEL_ID` in `src/constants.ts`) using WebGPU with automatic WASM fallback — either to progressively enhance existing YouTube captions or to transcribe captionless videos. Finished transcripts are cached in IndexedDB.

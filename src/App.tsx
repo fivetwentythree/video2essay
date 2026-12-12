@@ -11,6 +11,7 @@ import {
 } from "react";
 import { PlayerCard, YouTubePlayer, writePlaybackChrome } from "./Player";
 import {
+    ASR_MODEL_ID,
     PAGE_SCROLL_FADE_HEIGHT_PX,
     PAGE_SCROLL_FADE_IDLE_DELAY_MS,
     SEEK_STEP_S,
@@ -31,10 +32,16 @@ import {
     buildParagraphs,
     extractVideoId,
     loadVideoSource,
+    mergeProgressiveCues,
     parseCaptions,
     writeCachedSource,
 } from "./transcript";
-import type { EssayParagraph, VideoSource } from "./transcript";
+import type { Cue, EssayParagraph, VideoSource } from "./transcript";
+import { hasWebGpu, startBrowserTranscription } from "./transcribe";
+import type {
+    TranscriptionHandle,
+    TranscriptionProgress,
+} from "./transcribe";
 
 interface JustifiedParagraphProps {
     index: number;
@@ -378,15 +385,120 @@ function LoadingEssay({ videoId, backupStarted }: LoadingEssayProps) {
     );
 }
 
+type AsrStatusKind = "idle" | "running" | "error";
+
+interface AsrState {
+    status: AsrStatusKind;
+    progress: TranscriptionProgress;
+    error: string | null;
+}
+
+const INITIAL_ASR_PROGRESS: TranscriptionProgress = {
+    stage: "fetching",
+    progress: 0,
+    detail: "Fetching audio…",
+    completedChunks: 0,
+    totalChunks: 0,
+};
+
+const IDLE_ASR_STATE: AsrState = {
+    status: "idle",
+    progress: INITIAL_ASR_PROGRESS,
+    error: null,
+};
+
+function createBareSource(videoId: string): VideoSource {
+    return {
+        videoId,
+        title: "",
+        author: "",
+        durationS: 0,
+        cues: null,
+        languageCode: null,
+        asrModelId: null,
+        transcriptError: null,
+        isTranscriptErrorRetryable: false,
+    };
+}
+
+interface InlineAsrBarProps {
+    state: AsrState;
+    enhanced: boolean;
+    canEnhance: boolean;
+    onStart: () => void;
+    onCancel: () => void;
+    onDismiss?: () => void;
+}
+
+function InlineAsrBar({
+    state,
+    enhanced,
+    canEnhance,
+    onStart,
+    onCancel,
+    onDismiss,
+}: InlineAsrBarProps) {
+    if (state.status === "running") {
+        return (
+            <div className="asr-bar" role="status" aria-live="polite">
+                <span>{state.progress.detail}</span>
+                <button
+                    type="button"
+                    className="inline-action"
+                    onClick={onCancel}
+                >
+                    Cancel
+                </button>
+            </div>
+        );
+    }
+    if (state.status === "error" && state.error) {
+        return (
+            <div className="asr-bar" role="status" aria-live="polite">
+                <span>{state.error}</span>
+                <button
+                    type="button"
+                    className="inline-action"
+                    onClick={onStart}
+                >
+                    Try again
+                </button>
+                {onDismiss ? (
+                    <button
+                        type="button"
+                        className="inline-action"
+                        onClick={onDismiss}
+                    >
+                        Dismiss
+                    </button>
+                ) : null}
+            </div>
+        );
+    }
+    if (enhanced || !canEnhance) {
+        return null;
+    }
+    return (
+        <div className="asr-bar">
+            <button type="button" className="inline-action" onClick={onStart}>
+                Enhance transcript
+            </button>
+        </div>
+    );
+}
+
 interface ErrorViewProps {
     videoId: string;
     source: VideoSource | null;
     reason: string;
     canRetry: boolean;
     fileMessage: string | null;
+    asrState: AsrState;
     onRetry: () => void;
     onFile: (file: File) => void;
     onOpen: (videoId: string) => void;
+    onTranscribe: () => void;
+    onCancelTranscription: () => void;
 }
 
 function ErrorView({
@@ -395,13 +507,17 @@ function ErrorView({
     reason,
     canRetry,
     fileMessage,
+    asrState,
     onRetry,
     onFile,
     onOpen,
+    onTranscribe,
+    onCancelTranscription,
 }: ErrorViewProps) {
     const byline = source
         ? [source.author, source.title].filter(Boolean).join(", ")
         : "";
+    const isTranscribing = asrState.status === "running";
     return (
         <main id="main-content" tabIndex={-1} className="page page-reader">
             <h1 className="visually-hidden">
@@ -425,7 +541,7 @@ function ErrorView({
                             aria-live="polite"
                         >
                             {reason} Choose a .vtt or .srt captions file for
-                            this video to read it anyway.
+                            this video, or transcribe the audio in your browser.
                         </p>
                         <div className="fallback-actions">
                             {canRetry ? (
@@ -437,12 +553,27 @@ function ErrorView({
                                     Try again
                                 </button>
                             ) : null}
+                            <button
+                                type="button"
+                                className="pill-button"
+                                onClick={onTranscribe}
+                                disabled={isTranscribing}
+                            >
+                                Transcribe in browser
+                            </button>
                             <CaptionsFileButton
                                 label="Choose captions file…"
                                 className="pill-button"
                                 onFile={onFile}
                             />
                         </div>
+                        <InlineAsrBar
+                            state={asrState}
+                            enhanced={false}
+                            canEnhance={false}
+                            onStart={onTranscribe}
+                            onCancel={onCancelTranscription}
+                        />
                         {fileMessage ? (
                             <p
                                 className="essay-meta"
@@ -487,6 +618,7 @@ export default function App() {
     const [fileMessage, setFileMessage] = useState<string | null>(null);
     const [durationS, setDurationS] = useState(0);
     const [activeParagraph, setActiveParagraph] = useState(-1);
+    const [asrState, setAsrState] = useState<AsrState>(IDLE_ASR_STATE);
 
     const playerMountRef = useRef<HTMLDivElement | null>(null);
     const timeLabelRef = useRef<HTMLSpanElement | null>(null);
@@ -496,29 +628,187 @@ export default function App() {
     const narrationRef = useRef<NarrationController | null>(null);
     const topFadeRef = useRef<HTMLDivElement | null>(null);
     const bottomFadeRef = useRef<HTMLDivElement | null>(null);
+    const sourceRef = useRef<VideoSource | null>(null);
+    const paragraphsRef = useRef<readonly EssayParagraph[]>(EMPTY_PARAGRAPHS);
+    const durationRef = useRef(0);
+    const transcriptionRef = useRef<TranscriptionHandle | null>(null);
+    const transcriptionRunRef = useRef(0);
+    const baseCuesRef = useRef<Cue[] | null>(null);
+    const enhancedCuesRef = useRef<Cue[]>([]);
 
     const playback = useMemo<PlaybackController | null>(
         () => (videoId ? createPlaybackController() : null),
         [videoId],
     );
+    const webGpuAvailable = useMemo(() => hasWebGpu(), []);
+    const playerVideoId = localSource ? null : videoId;
 
-    const openVideo = useCallback((nextVideoId: string) => {
-        setLocalSource(null);
-        setFileMessage(null);
-        setSource(null);
-        setStatus("loading");
-        setBackupStarted(false);
-        setFatalError(null);
-        setDurationS(0);
-        setActiveParagraph(-1);
-        setVideoId(nextVideoId);
-        const url = new URL(window.location.href);
-        url.searchParams.set("v", nextVideoId);
-        window.history.pushState({ videoId: nextVideoId }, "", url);
-        window.scrollTo({ top: 0 });
+    useLayoutEffect(() => {
+        sourceRef.current = source;
+    }, [source]);
+
+    const restoreBaseCues = useCallback(() => {
+        const base = baseCuesRef.current;
+        const previous = sourceRef.current;
+        baseCuesRef.current = null;
+        enhancedCuesRef.current = [];
+        if (!base || base.length === 0 || !previous) {
+            return;
+        }
+        const restored: VideoSource = { ...previous, cues: [...base] };
+        sourceRef.current = restored;
+        setSource(restored);
     }, []);
 
+    const stopTranscription = useCallback(
+        (shouldRestoreCues = true) => {
+            transcriptionRunRef.current += 1;
+            const handle = transcriptionRef.current;
+            transcriptionRef.current = null;
+            handle?.cancel();
+            if (shouldRestoreCues) {
+                restoreBaseCues();
+            } else {
+                baseCuesRef.current = null;
+                enhancedCuesRef.current = [];
+            }
+            setAsrState(IDLE_ASR_STATE);
+        },
+        [restoreBaseCues],
+    );
+
+    const startTranscription = useCallback(() => {
+        if (!playerVideoId || transcriptionRef.current) {
+            return;
+        }
+        transcriptionRunRef.current += 1;
+        const runId = transcriptionRunRef.current;
+        const currentCues = sourceRef.current?.cues ?? null;
+        baseCuesRef.current = currentCues ? [...currentCues] : null;
+        enhancedCuesRef.current = [];
+        setAsrState({
+            status: "running",
+            progress: INITIAL_ASR_PROGRESS,
+            error: null,
+        });
+        let active = true;
+        const isCurrent = () => active && transcriptionRunRef.current === runId;
+        const commitCues = (nextCues: Cue[]) => {
+            const previous = sourceRef.current ?? createBareSource(playerVideoId);
+            const updated: VideoSource = { ...previous, cues: nextCues };
+            sourceRef.current = updated;
+            setSource(updated);
+            setStatus("ready");
+            setFatalError(null);
+        };
+        const handle = startBrowserTranscription({
+            videoId: playerVideoId,
+            onProgress: (progress) => {
+                if (!isCurrent()) {
+                    return;
+                }
+                setAsrState({ status: "running", progress, error: null });
+            },
+            onChunk: (cue, throughS) => {
+                if (!isCurrent()) {
+                    return;
+                }
+                if (cue) {
+                    enhancedCuesRef.current.push(cue);
+                }
+                if (enhancedCuesRef.current.length === 0) {
+                    return;
+                }
+                commitCues(
+                    mergeProgressiveCues(
+                        baseCuesRef.current,
+                        enhancedCuesRef.current,
+                        throughS,
+                    ),
+                );
+            },
+            onComplete: (allCues, audioDurationS) => {
+                if (!isCurrent()) {
+                    return;
+                }
+                active = false;
+                transcriptionRef.current = null;
+                baseCuesRef.current = null;
+                enhancedCuesRef.current = [];
+                const previous =
+                    sourceRef.current ?? createBareSource(playerVideoId);
+                const updated: VideoSource = {
+                    ...previous,
+                    cues: allCues,
+                    durationS: previous.durationS || audioDurationS,
+                    languageCode: previous.languageCode ?? "en",
+                    asrModelId: ASR_MODEL_ID,
+                    transcriptError: null,
+                    isTranscriptErrorRetryable: false,
+                };
+                sourceRef.current = updated;
+                setSource(updated);
+                setStatus("ready");
+                setFatalError(null);
+                setAsrState(IDLE_ASR_STATE);
+                void writeCachedSource(updated);
+            },
+            onError: (message) => {
+                if (!isCurrent()) {
+                    return;
+                }
+                active = false;
+                transcriptionRef.current = null;
+                restoreBaseCues();
+                setAsrState({
+                    status: "error",
+                    progress: INITIAL_ASR_PROGRESS,
+                    error: message,
+                });
+            },
+            onCancel: () => {
+                if (!isCurrent()) {
+                    return;
+                }
+                active = false;
+                transcriptionRef.current = null;
+                restoreBaseCues();
+                setAsrState(IDLE_ASR_STATE);
+            },
+        });
+        transcriptionRef.current = active ? handle : null;
+    }, [playerVideoId, restoreBaseCues]);
+
+    useEffect(() => {
+        return () => {
+            transcriptionRunRef.current += 1;
+            transcriptionRef.current?.cancel();
+            transcriptionRef.current = null;
+        };
+    }, []);
+
+    const openVideo = useCallback(
+        (nextVideoId: string) => {
+            stopTranscription(false);
+            setLocalSource(null);
+            setFileMessage(null);
+            setSource(null);
+            setStatus("loading");
+            setBackupStarted(false);
+            setFatalError(null);
+            setDurationS(0);
+            setActiveParagraph(-1);
+            setVideoId(nextVideoId);
+            const url = new URL(window.location.href);
+            url.searchParams.set("v", nextVideoId);
+            window.history.pushState({ videoId: nextVideoId }, "", url);
+            window.scrollTo({ top: 0 });
+        },
+        [stopTranscription],
+    );
+
     const goHome = useCallback(() => {
+        stopTranscription(false);
         setLocalSource(null);
         setFileMessage(null);
         setSource(null);
@@ -532,10 +822,11 @@ export default function App() {
         url.searchParams.delete("v");
         window.history.pushState({}, "", url);
         window.scrollTo({ top: 0 });
-    }, []);
+    }, [stopTranscription]);
 
     useEffect(() => {
         const onPopState = () => {
+            stopTranscription(false);
             const nextVideoId = readVideoIdFromLocation();
             setLocalSource(null);
             setFileMessage(null);
@@ -549,7 +840,7 @@ export default function App() {
         };
         window.addEventListener("popstate", onPopState);
         return () => window.removeEventListener("popstate", onPopState);
-    }, []);
+    }, [stopTranscription]);
 
     useEffect(() => {
         if (!videoId) {
@@ -623,6 +914,15 @@ export default function App() {
         return cues[cues.length - 1]?.endS ?? 0;
     }, [cues]);
 
+    const displayDurationS =
+        durationS > 0
+            ? durationS
+            : cueDurationS || activeSource?.durationS || 0;
+
+    useLayoutEffect(() => {
+        durationRef.current = displayDurationS;
+    }, [displayDurationS]);
+
     useEffect(() => {
         if (!cues || cues.length === 0) {
             return;
@@ -663,8 +963,6 @@ export default function App() {
         view = "loading";
     }
 
-    const playerVideoId = localSource ? null : videoId;
-
     useEffect(() => {
         if (view !== "reading" || !playback) {
             return;
@@ -674,7 +972,7 @@ export default function App() {
             setDurationS(nextDuration);
             writePlaybackChrome(
                 playback.getTimeS(),
-                nextDuration,
+                nextDuration || durationRef.current,
                 { timeLabelRef, seekRef, seekFillRef },
             );
         };
@@ -685,24 +983,34 @@ export default function App() {
     const handleFrame = useCallback(
         (timeS: number) => {
             const effectiveDuration =
-                playback?.getDurationS() || cueDurationS || activeSource?.durationS || 0;
+                playback?.getDurationS() || durationRef.current;
             writePlaybackChrome(timeS, effectiveDuration, {
                 timeLabelRef,
                 seekRef,
                 seekFillRef,
             });
         },
-        [playback, cueDurationS, activeSource?.durationS],
+        [playback],
     );
+
+    useLayoutEffect(() => {
+        paragraphsRef.current = paragraphs;
+        narrationRef.current?.updateParagraphs(paragraphs);
+    }, [paragraphs]);
 
     useEffect(() => {
         const root = essayBodyRef.current;
-        if (view !== "reading" || !root || !playback || paragraphs.length === 0) {
+        if (
+            view !== "reading" ||
+            !root ||
+            !playback ||
+            paragraphsRef.current.length === 0
+        ) {
             return;
         }
         const controller = createNarrationController({
             root,
-            paragraphs,
+            paragraphs: paragraphsRef.current,
             playback,
             onActiveParagraphChange: (index) => {
                 setActiveParagraph(index);
@@ -714,7 +1022,7 @@ export default function App() {
             narrationRef.current = null;
             controller.dispose();
         };
-    }, [view, playback, paragraphs, handleFrame]);
+    }, [view, playback, handleFrame]);
 
     useLayoutEffect(() => {
         narrationRef.current?.refresh();
@@ -860,6 +1168,7 @@ export default function App() {
 
     const handleFile = useCallback(
         async (file: File) => {
+            stopTranscription(false);
             setFileMessage(null);
             let text = "";
             try {
@@ -914,26 +1223,29 @@ export default function App() {
             setActiveParagraph(-1);
             void writeCachedSource(local);
         },
-        [videoId, source],
+        [videoId, source, stopTranscription],
     );
 
     const retry = useCallback(() => {
+        stopTranscription(false);
         setReloadCount((count) => count + 1);
         setFileMessage(null);
-    }, []);
+    }, [stopTranscription]);
 
     const byline = activeSource
         ? [activeSource.author, activeSource.title].filter(Boolean).join(", ")
         : "";
-    const displayDurationS =
-        durationS > 0
-            ? durationS
-            : cueDurationS || activeSource?.durationS || 0;
     const reason =
         source?.transcriptError ??
         fatalError ??
         "Couldn't read this video's transcript.";
     const canRetry = source ? source.isTranscriptErrorRetryable : true;
+    const asrEnhanced = activeSource?.asrModelId === ASR_MODEL_ID;
+    const showAsrStrip =
+        playerVideoId !== null &&
+        (asrState.status === "running" ||
+            (asrState.status === "error" && asrState.error !== null) ||
+            (!asrEnhanced && webGpuAvailable));
 
     return (
         <>
@@ -972,9 +1284,12 @@ export default function App() {
                     reason={reason}
                     canRetry={canRetry}
                     fileMessage={fileMessage}
+                    asrState={asrState}
                     onRetry={retry}
                     onFile={handleFile}
                     onOpen={openVideo}
+                    onTranscribe={startTranscription}
+                    onCancelTranscription={() => stopTranscription(true)}
                 />
             ) : null}
             {view === "reading" ? (
@@ -1010,8 +1325,28 @@ export default function App() {
                             data-playable={playerVideoId ? "true" : "false"}
                             ref={essayBodyRef}
                         >
-                            {byline ? (
-                                <div className="essay-meta">{byline}</div>
+                            {byline || showAsrStrip ? (
+                                <div className="essay-header-group">
+                                    {byline ? (
+                                        <div className="essay-meta">
+                                            {byline}
+                                        </div>
+                                    ) : null}
+                                    {playerVideoId ? (
+                                        <InlineAsrBar
+                                            state={asrState}
+                                            enhanced={asrEnhanced}
+                                            canEnhance={webGpuAvailable}
+                                            onStart={startTranscription}
+                                            onCancel={() =>
+                                                stopTranscription(true)
+                                            }
+                                            onDismiss={() => {
+                                                setAsrState(IDLE_ASR_STATE);
+                                            }}
+                                        />
+                                    ) : null}
+                                </div>
                             ) : null}
                             <div className="dinkus" aria-hidden="true">
                                 * * *

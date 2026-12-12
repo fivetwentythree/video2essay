@@ -713,6 +713,15 @@ html[data-page-focused]::-webkit-scrollbar-thumb:active {
     }
 }
 
+.essay-header-group {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 6px;
+    width: 100%;
+    max-width: var(--essay-width);
+}
+
 .essay-meta {
     width: 100%;
     max-width: var(--essay-width);
@@ -722,6 +731,33 @@ html[data-page-focused]::-webkit-scrollbar-thumb:active {
     line-height: 140%;
     color: var(--quiet);
     text-align: center;
+}
+
+.asr-bar {
+    display: inline-flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: center;
+    gap: 6px 10px;
+    font-family: var(--font-sans);
+    font-size: 12px;
+    line-height: 140%;
+    color: var(--quiet);
+}
+
+.inline-action {
+    font-family: var(--font-sans);
+    font-size: 12px;
+    line-height: 140%;
+    color: var(--quiet);
+    text-decoration: underline;
+    text-underline-offset: 2px;
+    transition: color 0.15s;
+}
+
+.inline-action:hover {
+    color: var(--ink);
+    text-decoration: none;
 }
 
 .dinkus {
@@ -866,6 +902,10 @@ html[data-page-focused]::-webkit-scrollbar-thumb:active {
 
 .pill-button:focus-visible {
     outline-style: solid;
+}
+
+.pill-button:disabled {
+    opacity: 0.55;
 }
 
 @media (prefers-reduced-motion: reduce) {

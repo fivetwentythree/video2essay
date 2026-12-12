@@ -22,6 +22,7 @@ import type { EssayParagraph } from "./transcript";
 
 export interface NarrationController {
     refresh: () => void;
+    updateParagraphs: (paragraphs: readonly EssayParagraph[]) => void;
     dispose: () => void;
 }
 
@@ -149,7 +150,8 @@ export function createNarrationController(options: {
     onActiveParagraphChange: (index: number) => void;
     onFrame: (timeS: number) => void;
 }): NarrationController {
-    const { root, paragraphs, playback, onActiveParagraphChange, onFrame } = options;
+    const { root, playback, onActiveParagraphChange, onFrame } = options;
+    let paragraphs: readonly EssayParagraph[] = options.paragraphs;
     const reducedMotion =
         typeof window !== "undefined" &&
         window.matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -694,6 +696,29 @@ export function createNarrationController(options: {
         ensureLoop();
     }
 
+    function updateParagraphs(nextParagraphs: readonly EssayParagraph[]) {
+        if (disposed) {
+            return;
+        }
+        paragraphs = nextParagraphs;
+        cachedWordKey = "";
+        cachedWordEl = null;
+        const timeS = playback.getTimeS();
+        const nextIndex = findActiveParagraphIndex(timeS);
+        if (nextIndex >= 0 && nextIndex !== activeIndex) {
+            activateParagraph(nextIndex);
+        } else if (nextIndex >= 0) {
+            activeParagraphEl = findParagraphElement(activeIndex);
+            observeActiveParagraph();
+            characters = collectCharacters();
+        }
+        if (volume > 0) {
+            applyColors(timeS, performance.now());
+            stylesApplied = true;
+        }
+        ensureLoop();
+    }
+
     function dispose() {
         if (disposed) {
             return;
@@ -733,5 +758,5 @@ export function createNarrationController(options: {
     }
     ensureLoop();
 
-    return { refresh, dispose };
+    return { refresh, updateParagraphs, dispose };
 }

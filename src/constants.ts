@@ -73,6 +73,16 @@ export const ESSAY_FOLLOW_SCROLL_COOLDOWN_MS = 700;
 export const PAGE_SCROLL_FADE_HEIGHT_PX = 48;
 export const PAGE_SCROLL_FADE_IDLE_DELAY_MS = 180;
 
+export const ASR_MODEL_ID = "onnx-community/moonshine-tiny-ONNX";
+export const ASR_SAMPLE_RATE = 16_000;
+export const ASR_MIN_CHUNK_S = 10;
+export const ASR_TARGET_CHUNK_S = 15;
+export const ASR_MAX_CHUNK_S = 20;
+export const ASR_SILENCE_WINDOW_MS = 50;
+export const ASR_AUDIO_FETCH_TIMEOUT_MS = 30_000;
+export const ASR_DTYPE_WEBGPU = "q4" as const;
+export const ASR_DTYPE_WASM = "q8" as const;
+
 export const VIDEO_ESSAY_SAMPLES = [
     {
         videoId: "8pTEmbeENF4",
