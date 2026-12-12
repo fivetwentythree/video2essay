@@ -1,0 +1,1065 @@
+import {
+    Fragment,
+    memo,
+    useCallback,
+    useEffect,
+    useId,
+    useLayoutEffect,
+    useMemo,
+    useRef,
+    useState,
+} from "react";
+import { PlayerCard, YouTubePlayer, writePlaybackChrome } from "./Player";
+import {
+    PAGE_SCROLL_FADE_HEIGHT_PX,
+    PAGE_SCROLL_FADE_IDLE_DELAY_MS,
+    SEEK_STEP_S,
+    VIDEO_ESSAY_SAMPLES,
+} from "./constants";
+import {
+    createPlaybackController,
+    getPosterUrl,
+    getWatchUrl,
+    loadYouTubeIframeApi,
+} from "./playback";
+import type { PlaybackController } from "./playback";
+import { preloadHyphenator, useJustifiedLines } from "./justify";
+import type { JustifiedLine } from "./justify";
+import { createNarrationController } from "./narration";
+import type { NarrationController } from "./narration";
+import {
+    buildParagraphs,
+    extractVideoId,
+    loadVideoSource,
+    parseCaptions,
+    writeCachedSource,
+} from "./transcript";
+import type { EssayParagraph, VideoSource } from "./transcript";
+
+interface JustifiedParagraphProps {
+    index: number;
+    words: readonly string[];
+    languageCode: string | null;
+    isActive: boolean;
+}
+
+interface LineViewProps {
+    line: JustifiedLine;
+    isActive: boolean;
+}
+
+function WordSpan({
+    wordIndex,
+    text,
+    hasHyphen = false,
+    isActive,
+}: {
+    wordIndex: number;
+    text: string;
+    hasHyphen?: boolean;
+    isActive: boolean;
+}) {
+    const display = hasHyphen ? `${text}-` : text;
+    return (
+        <span className="essay-word" data-word={wordIndex}>
+            {isActive
+                ? Array.from(display).map((character, characterIndex) => (
+                      <span
+                          className="essay-character"
+                          data-character=""
+                          key={characterIndex}
+                      >
+                          {character}
+                      </span>
+                  ))
+                : display}
+        </span>
+    );
+}
+
+function LineView({ line, isActive }: LineViewProps) {
+    const lastFragmentIndex = line.fragments.length - 1;
+    const isSingleFragment = line.fragments.length === 1;
+    return (
+        <span
+            className={
+                isSingleFragment ? "essay-line essay-line-wrap" : "essay-line"
+            }
+            style={{
+                wordSpacing: `${line.wordSpacingPx}px`,
+                letterSpacing: `${line.letterSpacingPx}px`,
+                marginInlineStart: `${-line.startHangPx}px`,
+            }}
+        >
+            {line.fragments.map((fragment, fragmentIndex) => {
+                const isLast = fragmentIndex === lastFragmentIndex;
+                return (
+                    <Fragment key={fragmentIndex}>
+                        {fragmentIndex > 0 ? " " : null}
+                        <WordSpan
+                            wordIndex={fragment.wordIndex}
+                            text={fragment.text}
+                            hasHyphen={isLast && line.isHyphenated}
+                            isActive={isActive}
+                        />
+                    </Fragment>
+                );
+            })}
+        </span>
+    );
+}
+
+const JustifiedParagraph = memo(function JustifiedParagraph({
+    index,
+    words,
+    languageCode,
+    isActive,
+}: JustifiedParagraphProps) {
+    const ref = useRef<HTMLParagraphElement | null>(null);
+    const lines = useJustifiedLines(ref, words, languageCode);
+    return (
+        <p
+            ref={ref}
+            className={
+                lines ? "essay-paragraph essay-paragraph-justified" : "essay-paragraph"
+            }
+            data-paragraph={index}
+            data-active={isActive ? "true" : "false"}
+        >
+            {lines
+                ? lines.map((line, lineIndex) => (
+                      <LineView
+                          key={lineIndex}
+                          line={line}
+                          isActive={isActive}
+                      />
+                  ))
+                : words.map((word, wordIndex) => (
+                      <Fragment key={wordIndex}>
+                          {wordIndex > 0 ? " " : null}
+                          <WordSpan
+                              wordIndex={wordIndex}
+                              text={word}
+                              isActive={isActive}
+                          />
+                      </Fragment>
+                  ))}
+        </p>
+    );
+});
+
+interface UrlFormProps {
+    onOpen: (videoId: string) => void;
+    compact?: boolean;
+}
+
+function UrlForm({ onOpen, compact = false }: UrlFormProps) {
+    const inputId = useId();
+    const errorId = `${inputId}-error`;
+    const [value, setValue] = useState("");
+    const [error, setError] = useState<string | null>(null);
+
+    const submit = useCallback(
+        (raw: string) => {
+            const videoId = extractVideoId(raw);
+            if (!videoId) {
+                setError("That doesn't look like a YouTube link.");
+                return;
+            }
+            setError(null);
+            setValue("");
+            onOpen(videoId);
+        },
+        [onOpen],
+    );
+
+    return (
+        <form
+            className={compact ? "url-form url-form-compact" : "url-form"}
+            onSubmit={(event) => {
+                event.preventDefault();
+                submit(value);
+            }}
+            noValidate
+        >
+            <div className="url-row">
+                <label className="visually-hidden" htmlFor={inputId}>
+                    YouTube link
+                </label>
+                <input
+                    id={inputId}
+                    type="text"
+                    name="video-url"
+                    inputMode="url"
+                    autoComplete="off"
+                    autoCapitalize="off"
+                    spellCheck={false}
+                    placeholder="https://youtu.be/…"
+                    value={value}
+                    aria-invalid={error ? true : undefined}
+                    aria-describedby={errorId}
+                    onChange={(event) => {
+                        setValue(event.target.value);
+                        if (error) {
+                            setError(null);
+                        }
+                    }}
+                    onPaste={(event) => {
+                        const pasted = event.clipboardData.getData("text");
+                        const videoId = extractVideoId(pasted);
+                        if (videoId) {
+                            event.preventDefault();
+                            submit(pasted);
+                        }
+                    }}
+                />
+                <button type="submit">Read</button>
+            </div>
+            <p
+                className="url-error"
+                id={errorId}
+                role="status"
+                aria-live="polite"
+            >
+                {error}
+            </p>
+        </form>
+    );
+}
+
+interface CaptionsFileButtonProps {
+    label: string;
+    className?: string;
+    onFile: (file: File) => void;
+}
+
+function CaptionsFileButton({
+    label,
+    className = "local-button",
+    onFile,
+}: CaptionsFileButtonProps) {
+    const inputRef = useRef<HTMLInputElement | null>(null);
+    return (
+        <>
+            <button
+                type="button"
+                className={className}
+                onClick={() => inputRef.current?.click()}
+            >
+                {label}
+            </button>
+            <input
+                ref={inputRef}
+                className="visually-hidden"
+                type="file"
+                accept=".vtt,.srt,text/vtt,application/x-subrip"
+                tabIndex={-1}
+                onChange={(event) => {
+                    const file = event.target.files?.[0];
+                    event.target.value = "";
+                    if (file) {
+                        onFile(file);
+                    }
+                }}
+            />
+        </>
+    );
+}
+
+interface LandingViewProps {
+    onOpen: (videoId: string) => void;
+    onFile: (file: File) => void;
+    fileMessage: string | null;
+}
+
+function LandingView({ onOpen, onFile, fileMessage }: LandingViewProps) {
+    return (
+        <main id="main-content" tabIndex={-1} className="page landing">
+            <h1 className="visually-hidden">Video to essay</h1>
+            <p className="landing-intro">
+                Paste a YouTube link. The transcript becomes an essay. Press
+                play and the words light up as they're spoken. Click any word
+                to jump there.
+            </p>
+            <UrlForm onOpen={onOpen} />
+            <section className="samples" aria-labelledby="samples-heading">
+                <h2 id="samples-heading">Or read one of these</h2>
+                <ul className="sample-list">
+                    {VIDEO_ESSAY_SAMPLES.map((sample) => (
+                        <li key={sample.videoId}>
+                            <a
+                                className="sample-link"
+                                href={`?v=${sample.videoId}`}
+                                onClick={(event) => {
+                                    event.preventDefault();
+                                    onOpen(sample.videoId);
+                                }}
+                            >
+                                <span className="sample-title">
+                                    {sample.title}
+                                </span>
+                                <span className="sample-speaker">
+                                    {sample.speaker}
+                                </span>
+                            </a>
+                        </li>
+                    ))}
+                </ul>
+            </section>
+            <div className="local-option">
+                <CaptionsFileButton
+                    label="Or open a local .vtt / .srt captions file"
+                    onFile={onFile}
+                />
+                {fileMessage ? (
+                    <p
+                        className="file-message"
+                        role="status"
+                        aria-live="polite"
+                    >
+                        {fileMessage}
+                    </p>
+                ) : null}
+            </div>
+        </main>
+    );
+}
+
+interface LoadingEssayProps {
+    videoId: string;
+    backupStarted: boolean;
+}
+
+function LoadingEssay({ videoId, backupStarted }: LoadingEssayProps) {
+    return (
+        <main id="main-content" tabIndex={-1} className="page page-reader">
+            <div className="reader-layout">
+                <div className="inert-wrapper" inert>
+                    <PlayerCard
+                        posterUrl={getPosterUrl(videoId)}
+                        watchUrl={getWatchUrl(videoId)}
+                        durationS={0}
+                        playback={null}
+                    />
+                </div>
+                <div className="essay-column" aria-busy="true">
+                    <output className="essay-meta">
+                        {backupStarted
+                            ? "The main transcript service is busy. Trying backup servers…"
+                            : "Reading the transcript…"}
+                    </output>
+                    <div className="dinkus" aria-hidden="true">
+                        * * *
+                    </div>
+                    {[6, 5, 7].map((lineCount, paragraphIndex) => (
+                        <div
+                            className="skeleton-paragraph"
+                            key={paragraphIndex}
+                            aria-hidden="true"
+                        >
+                            {Array.from(
+                                { length: lineCount },
+                                (_, lineIndex) => (
+                                    <div
+                                        className={
+                                            lineIndex === lineCount - 1
+                                                ? "skeleton-line skeleton-line-short"
+                                                : "skeleton-line"
+                                        }
+                                        key={lineIndex}
+                                    />
+                                ),
+                            )}
+                        </div>
+                    ))}
+                </div>
+            </div>
+        </main>
+    );
+}
+
+interface ErrorViewProps {
+    videoId: string;
+    source: VideoSource | null;
+    reason: string;
+    canRetry: boolean;
+    fileMessage: string | null;
+    onRetry: () => void;
+    onFile: (file: File) => void;
+    onOpen: (videoId: string) => void;
+}
+
+function ErrorView({
+    videoId,
+    source,
+    reason,
+    canRetry,
+    fileMessage,
+    onRetry,
+    onFile,
+    onOpen,
+}: ErrorViewProps) {
+    const byline = source
+        ? [source.author, source.title].filter(Boolean).join(", ")
+        : "";
+    return (
+        <main id="main-content" tabIndex={-1} className="page page-reader">
+            <h1 className="visually-hidden">
+                {source?.title || "Video to essay"}
+            </h1>
+            <div className="reader-layout">
+                <div className="inert-wrapper" inert>
+                    <PlayerCard
+                        posterUrl={getPosterUrl(videoId)}
+                        watchUrl={getWatchUrl(videoId)}
+                        durationS={0}
+                        playback={null}
+                    />
+                </div>
+                <div className="essay-column">
+                    {byline ? <div className="essay-meta">{byline}</div> : null}
+                    <div className="fallback-block">
+                        <p
+                            className="essay-meta"
+                            role="status"
+                            aria-live="polite"
+                        >
+                            {reason} Choose a .vtt or .srt captions file for
+                            this video to read it anyway.
+                        </p>
+                        <div className="fallback-actions">
+                            {canRetry ? (
+                                <button
+                                    type="button"
+                                    className="pill-button"
+                                    onClick={onRetry}
+                                >
+                                    Try again
+                                </button>
+                            ) : null}
+                            <CaptionsFileButton
+                                label="Choose captions file…"
+                                className="pill-button"
+                                onFile={onFile}
+                            />
+                        </div>
+                        {fileMessage ? (
+                            <p
+                                className="essay-meta"
+                                role="status"
+                                aria-live="polite"
+                            >
+                                {fileMessage}
+                            </p>
+                        ) : null}
+                    </div>
+                    <UrlForm onOpen={onOpen} compact />
+                </div>
+            </div>
+        </main>
+    );
+}
+
+const EMPTY_PARAGRAPHS: EssayParagraph[] = [];
+
+function readVideoIdFromLocation(): string | null {
+    const params = new URLSearchParams(window.location.search);
+    const value = params.get("v");
+    if (!value) {
+        return null;
+    }
+    return extractVideoId(value);
+}
+
+type ViewKind = "landing" | "loading" | "reading" | "error";
+type StatusKind = "idle" | "loading" | "ready" | "error";
+
+export default function App() {
+    const [videoId, setVideoId] = useState<string | null>(
+        readVideoIdFromLocation,
+    );
+    const [localSource, setLocalSource] = useState<VideoSource | null>(null);
+    const [source, setSource] = useState<VideoSource | null>(null);
+    const [status, setStatus] = useState<StatusKind>("idle");
+    const [backupStarted, setBackupStarted] = useState(false);
+    const [fatalError, setFatalError] = useState<string | null>(null);
+    const [reloadCount, setReloadCount] = useState(0);
+    const [fileMessage, setFileMessage] = useState<string | null>(null);
+    const [durationS, setDurationS] = useState(0);
+    const [activeParagraph, setActiveParagraph] = useState(-1);
+
+    const playerMountRef = useRef<HTMLDivElement | null>(null);
+    const timeLabelRef = useRef<HTMLSpanElement | null>(null);
+    const seekRef = useRef<HTMLDivElement | null>(null);
+    const seekFillRef = useRef<HTMLDivElement | null>(null);
+    const essayBodyRef = useRef<HTMLDivElement | null>(null);
+    const narrationRef = useRef<NarrationController | null>(null);
+    const topFadeRef = useRef<HTMLDivElement | null>(null);
+    const bottomFadeRef = useRef<HTMLDivElement | null>(null);
+
+    const playback = useMemo<PlaybackController | null>(
+        () => (videoId ? createPlaybackController() : null),
+        [videoId],
+    );
+
+    const openVideo = useCallback((nextVideoId: string) => {
+        setLocalSource(null);
+        setFileMessage(null);
+        setSource(null);
+        setStatus("loading");
+        setBackupStarted(false);
+        setFatalError(null);
+        setDurationS(0);
+        setActiveParagraph(-1);
+        setVideoId(nextVideoId);
+        const url = new URL(window.location.href);
+        url.searchParams.set("v", nextVideoId);
+        window.history.pushState({ videoId: nextVideoId }, "", url);
+        window.scrollTo({ top: 0 });
+    }, []);
+
+    const goHome = useCallback(() => {
+        setLocalSource(null);
+        setFileMessage(null);
+        setSource(null);
+        setStatus("idle");
+        setBackupStarted(false);
+        setFatalError(null);
+        setDurationS(0);
+        setActiveParagraph(-1);
+        setVideoId(null);
+        const url = new URL(window.location.href);
+        url.searchParams.delete("v");
+        window.history.pushState({}, "", url);
+        window.scrollTo({ top: 0 });
+    }, []);
+
+    useEffect(() => {
+        const onPopState = () => {
+            const nextVideoId = readVideoIdFromLocation();
+            setLocalSource(null);
+            setFileMessage(null);
+            setSource(null);
+            setStatus(nextVideoId ? "loading" : "idle");
+            setFatalError(null);
+            setBackupStarted(false);
+            setDurationS(0);
+            setActiveParagraph(-1);
+            setVideoId(nextVideoId);
+        };
+        window.addEventListener("popstate", onPopState);
+        return () => window.removeEventListener("popstate", onPopState);
+    }, []);
+
+    useEffect(() => {
+        if (!videoId) {
+            return;
+        }
+        setStatus("loading");
+        setBackupStarted(false);
+        void loadYouTubeIframeApi().catch(() => undefined);
+        const fontReady =
+            typeof document !== "undefined" && document.fonts
+                ? document.fonts.load('18px "Newsreader"').catch(() => undefined)
+                : Promise.resolve();
+        const controller = new AbortController();
+        let cancelled = false;
+        loadVideoSource(videoId, controller.signal, () => {
+            if (!cancelled) {
+                setBackupStarted(true);
+            }
+        })
+            .then(async (next) => {
+                await Promise.all([
+                    fontReady,
+                    preloadHyphenator(next.languageCode),
+                ]);
+                if (cancelled) {
+                    return;
+                }
+                setSource(next);
+                setStatus("ready");
+            })
+            .catch((error: unknown) => {
+                if (cancelled) {
+                    return;
+                }
+                setFatalError(
+                    error instanceof Error
+                        ? error.message
+                        : "Couldn't load this video.",
+                );
+                setStatus("error");
+            });
+        return () => {
+            cancelled = true;
+            controller.abort();
+        };
+    }, [videoId, reloadCount]);
+
+    const activeSource = localSource ?? source;
+    const cues = activeSource?.cues ?? null;
+    const languageCode = activeSource?.languageCode ?? null;
+
+    const paragraphs = useMemo<EssayParagraph[]>(() => {
+        if (!cues || cues.length === 0) {
+            return EMPTY_PARAGRAPHS;
+        }
+        return buildParagraphs(cues, 0);
+    }, [cues]);
+
+    const paragraphWords = useMemo(
+        () =>
+            paragraphs.map((paragraph) =>
+                paragraph.words.map((word) => word.text),
+            ),
+        [paragraphs],
+    );
+
+    const cueDurationS = useMemo(() => {
+        if (!cues || cues.length === 0) {
+            return 0;
+        }
+        return cues[cues.length - 1]?.endS ?? 0;
+    }, [cues]);
+
+    useEffect(() => {
+        if (!cues || cues.length === 0) {
+            return;
+        }
+        void preloadHyphenator(languageCode);
+    }, [cues, languageCode]);
+
+    const handleMetaReady = useCallback(
+        (meta: { title: string; author: string }) => {
+            setSource((previous) => {
+                if (!previous) {
+                    return previous;
+                }
+                const title = previous.title || meta.title;
+                const author = previous.author || meta.author;
+                if (
+                    title === previous.title &&
+                    author === previous.author
+                ) {
+                    return previous;
+                }
+                return { ...previous, title, author };
+            });
+        },
+        [],
+    );
+
+    let view: ViewKind = "landing";
+    if (localSource) {
+        view = "reading";
+    } else if (!videoId) {
+        view = "landing";
+    } else if (status === "ready" && source) {
+        view = source.cues && source.cues.length > 0 ? "reading" : "error";
+    } else if (status === "error") {
+        view = "error";
+    } else {
+        view = "loading";
+    }
+
+    const playerVideoId = localSource ? null : videoId;
+
+    useEffect(() => {
+        if (view !== "reading" || !playback) {
+            return;
+        }
+        const sync = () => {
+            const nextDuration = playback.getDurationS();
+            setDurationS(nextDuration);
+            writePlaybackChrome(
+                playback.getTimeS(),
+                nextDuration,
+                { timeLabelRef, seekRef, seekFillRef },
+            );
+        };
+        sync();
+        return playback.subscribe(sync);
+    }, [view, playback]);
+
+    const handleFrame = useCallback(
+        (timeS: number) => {
+            const effectiveDuration =
+                playback?.getDurationS() || cueDurationS || activeSource?.durationS || 0;
+            writePlaybackChrome(timeS, effectiveDuration, {
+                timeLabelRef,
+                seekRef,
+                seekFillRef,
+            });
+        },
+        [playback, cueDurationS, activeSource?.durationS],
+    );
+
+    useEffect(() => {
+        const root = essayBodyRef.current;
+        if (view !== "reading" || !root || !playback || paragraphs.length === 0) {
+            return;
+        }
+        const controller = createNarrationController({
+            root,
+            paragraphs,
+            playback,
+            onActiveParagraphChange: (index) => {
+                setActiveParagraph(index);
+            },
+            onFrame: handleFrame,
+        });
+        narrationRef.current = controller;
+        return () => {
+            narrationRef.current = null;
+            controller.dispose();
+        };
+    }, [view, playback, paragraphs, handleFrame]);
+
+    useLayoutEffect(() => {
+        narrationRef.current?.refresh();
+    }, [activeParagraph]);
+
+    useEffect(() => {
+        if (view !== "reading" || !playback) {
+            return;
+        }
+        const onKeyDown = (event: KeyboardEvent) => {
+            if (
+                event.defaultPrevented ||
+                event.repeat ||
+                event.metaKey ||
+                event.ctrlKey ||
+                event.altKey
+            ) {
+                return;
+            }
+            if (event.target instanceof HTMLElement) {
+                const ignored = event.target.closest(
+                    "input, textarea, select, button, a, [role='slider'], " +
+                        "[contenteditable='true']",
+                );
+                if (ignored) {
+                    return;
+                }
+            }
+            const seekBy = (deltaS: number) => {
+                const activeDuration = playback.getDurationS();
+                const target = playback.getTimeS() + deltaS;
+                const clamped = Math.min(
+                    Math.max(target, 0),
+                    activeDuration > 0 ? activeDuration : Math.max(target, 0),
+                );
+                playback.seek(clamped, true);
+            };
+            switch (event.key) {
+                case " ":
+                    event.preventDefault();
+                    playback.toggle();
+                    break;
+                case "ArrowLeft":
+                    event.preventDefault();
+                    seekBy(-SEEK_STEP_S);
+                    break;
+                case "ArrowRight":
+                    event.preventDefault();
+                    seekBy(SEEK_STEP_S);
+                    break;
+                case "m":
+                case "M":
+                    event.preventDefault();
+                    playback.toggleMute();
+                    break;
+                default:
+                    break;
+            }
+        };
+        window.addEventListener("keydown", onKeyDown);
+        return () => window.removeEventListener("keydown", onKeyDown);
+    }, [view, playback]);
+
+    useEffect(() => {
+        const root = document.documentElement;
+        let idleTimer = 0;
+        let frameId = 0;
+        let scrolling = false;
+        const paintFades = () => {
+            frameId = 0;
+            const scrollTop = Math.max(0, root.scrollTop);
+            const remaining = Math.max(
+                0,
+                root.scrollHeight - root.clientHeight - scrollTop,
+            );
+            const active = scrolling && document.hasFocus() && !document.hidden;
+            const topOpacity = active
+                ? Math.min(scrollTop / PAGE_SCROLL_FADE_HEIGHT_PX, 1)
+                : 0;
+            const bottomOpacity = active
+                ? Math.min(remaining / PAGE_SCROLL_FADE_HEIGHT_PX, 1)
+                : 0;
+            if (topFadeRef.current) {
+                topFadeRef.current.style.opacity = String(topOpacity);
+            }
+            if (bottomFadeRef.current) {
+                bottomFadeRef.current.style.opacity = String(bottomOpacity);
+            }
+        };
+        const schedulePaint = () => {
+            if (frameId === 0) {
+                frameId = window.requestAnimationFrame(paintFades);
+            }
+        };
+        const stopScroll = () => {
+            scrolling = false;
+            window.clearTimeout(idleTimer);
+            schedulePaint();
+        };
+        const onScroll = () => {
+            scrolling = true;
+            window.clearTimeout(idleTimer);
+            schedulePaint();
+            idleTimer = window.setTimeout(
+                stopScroll,
+                PAGE_SCROLL_FADE_IDLE_DELAY_MS,
+            );
+        };
+        const onFocusChange = (event?: Event) => {
+            const focused =
+                event?.type !== "blur" &&
+                (event?.type === "focus" || document.hasFocus()) &&
+                !document.hidden;
+            root.toggleAttribute("data-page-focused", focused);
+            if (!focused) {
+                stopScroll();
+            }
+        };
+        onFocusChange();
+        window.addEventListener("scroll", onScroll, { passive: true });
+        window.addEventListener("resize", schedulePaint);
+        window.addEventListener("focus", onFocusChange);
+        window.addEventListener("blur", onFocusChange);
+        document.addEventListener("visibilitychange", onFocusChange);
+        return () => {
+            window.clearTimeout(idleTimer);
+            if (frameId !== 0) {
+                window.cancelAnimationFrame(frameId);
+            }
+            window.removeEventListener("scroll", onScroll);
+            window.removeEventListener("resize", schedulePaint);
+            window.removeEventListener("focus", onFocusChange);
+            window.removeEventListener("blur", onFocusChange);
+            document.removeEventListener("visibilitychange", onFocusChange);
+            root.removeAttribute("data-page-focused");
+        };
+    }, [view]);
+
+    useEffect(() => {
+        const title = activeSource?.title;
+        document.title = title ? `${title} — Video to essay` : "Video to essay";
+    }, [activeSource]);
+
+    const handleFile = useCallback(
+        async (file: File) => {
+            setFileMessage(null);
+            let text = "";
+            try {
+                text = await file.text();
+            } catch {
+                setFileMessage("Couldn't read that file.");
+                return;
+            }
+            const fileCues = parseCaptions(text);
+            if (fileCues.length === 0) {
+                setFileMessage(
+                    "Couldn't find captions in that file. Try a .vtt or .srt export.",
+                );
+                return;
+            }
+            const lastCue = fileCues[fileCues.length - 1];
+            const nextDurationS = lastCue?.endS ?? 0;
+            if (videoId) {
+                const next: VideoSource = {
+                    videoId,
+                    title:
+                        source?.title ||
+                        file.name.replace(/\.[^.]+$/, ""),
+                    author: source?.author ?? "",
+                    durationS: nextDurationS,
+                    cues: fileCues,
+                    languageCode: source?.languageCode ?? null,
+                    transcriptError: null,
+                    isTranscriptErrorRetryable: false,
+                };
+                setSource(next);
+                setStatus("ready");
+                setFatalError(null);
+                setActiveParagraph(-1);
+                void writeCachedSource(next);
+                return;
+            }
+            const local: VideoSource = {
+                videoId: `local:${file.name}`,
+                title: file.name.replace(/\.[^.]+$/, ""),
+                author: "Local captions",
+                durationS: nextDurationS,
+                cues: fileCues,
+                languageCode: null,
+                transcriptError: null,
+                isTranscriptErrorRetryable: false,
+            };
+            setLocalSource(local);
+            setSource(local);
+            setStatus("ready");
+            setFatalError(null);
+            setActiveParagraph(-1);
+            void writeCachedSource(local);
+        },
+        [videoId, source],
+    );
+
+    const retry = useCallback(() => {
+        setReloadCount((count) => count + 1);
+        setFileMessage(null);
+    }, []);
+
+    const byline = activeSource
+        ? [activeSource.author, activeSource.title].filter(Boolean).join(", ")
+        : "";
+    const displayDurationS =
+        durationS > 0
+            ? durationS
+            : cueDurationS || activeSource?.durationS || 0;
+    const reason =
+        source?.transcriptError ??
+        fatalError ??
+        "Couldn't read this video's transcript.";
+    const canRetry = source ? source.isTranscriptErrorRetryable : true;
+
+    return (
+        <>
+            <div
+                ref={topFadeRef}
+                className="page-fade page-fade-top"
+                data-page-scroll-fade="top"
+                aria-hidden="true"
+                style={{
+                    height: `calc(${PAGE_SCROLL_FADE_HEIGHT_PX}px + env(safe-area-inset-top))`,
+                }}
+            />
+            <div
+                ref={bottomFadeRef}
+                className="page-fade page-fade-bottom"
+                data-page-scroll-fade="bottom"
+                aria-hidden="true"
+                style={{
+                    height: `calc(${PAGE_SCROLL_FADE_HEIGHT_PX}px + env(safe-area-inset-bottom))`,
+                }}
+            />
+            {view === "landing" ? (
+                <LandingView
+                    onOpen={openVideo}
+                    onFile={handleFile}
+                    fileMessage={fileMessage}
+                />
+            ) : null}
+            {view === "loading" && videoId ? (
+                <LoadingEssay videoId={videoId} backupStarted={backupStarted} />
+            ) : null}
+            {view === "error" && videoId ? (
+                <ErrorView
+                    videoId={videoId}
+                    source={source}
+                    reason={reason}
+                    canRetry={canRetry}
+                    fileMessage={fileMessage}
+                    onRetry={retry}
+                    onFile={handleFile}
+                    onOpen={openVideo}
+                />
+            ) : null}
+            {view === "reading" ? (
+                <main
+                    id="main-content"
+                    tabIndex={-1}
+                    className={playerVideoId ? "page page-reader" : "page"}
+                >
+                    <h1 className="visually-hidden">
+                        {activeSource?.title || "Video to essay"}
+                    </h1>
+                    <div
+                        className={
+                            playerVideoId
+                                ? "reader-layout"
+                                : "reader-layout reader-layout-solo"
+                        }
+                    >
+                        {playerVideoId ? (
+                            <PlayerCard
+                                posterUrl={getPosterUrl(playerVideoId)}
+                                watchUrl={getWatchUrl(playerVideoId)}
+                                durationS={displayDurationS}
+                                playback={playback}
+                                mountRef={playerMountRef}
+                                timeLabelRef={timeLabelRef}
+                                seekRef={seekRef}
+                                seekFillRef={seekFillRef}
+                            />
+                        ) : null}
+                        <div
+                            className="essay-column"
+                            data-playable={playerVideoId ? "true" : "false"}
+                            ref={essayBodyRef}
+                        >
+                            {byline ? (
+                                <div className="essay-meta">{byline}</div>
+                            ) : null}
+                            <div className="dinkus" aria-hidden="true">
+                                * * *
+                            </div>
+                            {paragraphs.map((_paragraph, paragraphIndex) => (
+                                <Fragment key={paragraphIndex}>
+                                    <JustifiedParagraph
+                                        index={paragraphIndex}
+                                        words={
+                                            paragraphWords[paragraphIndex] ?? []
+                                        }
+                                        languageCode={languageCode}
+                                        isActive={
+                                            activeParagraph === paragraphIndex
+                                        }
+                                    />
+                                    {paragraphIndex < paragraphs.length - 1 ? (
+                                        <div
+                                            className="dinkus"
+                                            aria-hidden="true"
+                                        >
+                                            * * *
+                                        </div>
+                                    ) : null}
+                                </Fragment>
+                            ))}
+                            <div className="dinkus" aria-hidden="true">
+                                * * *
+                            </div>
+                            <button
+                                type="button"
+                                className="essay-meta read-another"
+                                onClick={goHome}
+                            >
+                                Read another video
+                            </button>
+                        </div>
+                    </div>
+                </main>
+            ) : null}
+            {view === "reading" && playerVideoId && playback ? (
+                <YouTubePlayer
+                    videoId={playerVideoId}
+                    playback={playback}
+                    mountRef={playerMountRef}
+                    onMetaReady={handleMetaReady}
+                />
+            ) : null}
+        </>
+    );
+}
