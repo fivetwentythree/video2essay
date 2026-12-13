@@ -86,6 +86,7 @@ const scope = self as unknown as WorkerScope;
 
 let activeRunId: number | null = null;
 const cancelledRunIds = new Set<number>();
+let usingGpu = false;
 let cachedTranscriber: Promise<AutomaticSpeechRecognitionPipeline> | null = null;
 
 function post(message: OutgoingMessage): void {
@@ -191,7 +192,7 @@ function getTranscriber(
         return cachedTranscriber;
     }
     const files = new Map<string, { loaded: number; total: number }>();
-    let reportedPercent = 0;
+    let reportedMiB = -1;
     const attempt = (
         device: Backend,
         dtype: Dtype,
@@ -203,16 +204,16 @@ function getTranscriber(
                 if (!recordDownloadProgress(files, info)) {
                     return;
                 }
-                const percent = Math.max(
-                    reportedPercent,
-                    aggregateDownloadPercent(files),
-                );
-                reportedPercent = percent;
+                // Transformers discovers files incrementally, so an early 100% is misleading.
+                const downloaded = Array.from(files.values()).reduce((sum, f) => sum + f.loaded, 0);
+                const mib = Math.floor(downloaded / 1048576);
+                if (mib <= reportedMiB) return;
+                reportedMiB = mib;
                 postProgress(
                     runId,
                     "downloading",
-                    percent,
-                    `Downloading model… ${Math.round(percent)}%`,
+                    aggregateDownloadPercent(files),
+                    mib ? `Downloading model… ${mib} MiB received` : "Downloading model…",
                     0,
                     totalChunks,
                 );
@@ -222,11 +223,12 @@ function getTranscriber(
         if (canUseWebGpu(preferWebGpu)) {
             try {
                 const transcriber = await attempt("webgpu", ASR_DTYPE_WEBGPU);
+                usingGpu = true;
                 postProgress(runId, "loading", 100, "Model loaded.", 0, totalChunks);
                 return transcriber;
             } catch {
                 files.clear();
-                reportedPercent = 0;
+                reportedMiB = -1;
                 postProgress(
                     runId,
                     "loading",
@@ -259,7 +261,7 @@ async function runTranscription(message: StartMessage): Promise<void> {
             ? "Loading model…"
             : "Loading model (CPU)…";
         postProgress(runId, "loading", 0, initialDetail, 0, totalChunks);
-        const transcriber = await getTranscriber(
+        let transcriber = await getTranscriber(
             runId,
             preferWebGpu,
             totalChunks,
@@ -283,7 +285,21 @@ async function runTranscription(message: StartMessage): Promise<void> {
                 index,
                 totalChunks,
             );
-            const output = (await transcriber(chunk.audio)) as AsrOutput;
+            // Some GPU drivers initialize successfully but fail on the first inference.
+            const audio = chunk.audio.length < 16000 ? new Float32Array(16000) : chunk.audio;
+            if (audio !== chunk.audio) audio.set(chunk.audio);
+            let output: AsrOutput;
+            try {
+                output = await transcriber(audio);
+            } catch (error) {
+                if (!usingGpu || isCancelled(runId)) throw error;
+                usingGpu = false;
+                cachedTranscriber = null;
+                await transcriber.dispose().catch(() => undefined);
+                postProgress(runId, "loading", 0, "Switching to CPU…", index, totalChunks);
+                transcriber = await getTranscriber(runId, false, totalChunks);
+                output = await transcriber(audio);
+            }
             if (isCancelled(runId)) {
                 return;
             }

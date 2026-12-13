@@ -37,7 +37,8 @@ import {
     writeCachedSource,
 } from "./transcript";
 import type { Cue, EssayParagraph, VideoSource } from "./transcript";
-import { hasWebGpu, startBrowserTranscription } from "./transcribe";
+import { canShareTab } from "./tabAudio";
+import { startBrowserTranscription } from "./transcribe";
 import type {
     TranscriptionHandle,
     TranscriptionProgress,
@@ -425,6 +426,10 @@ interface InlineAsrBarProps {
     state: AsrState;
     enhanced: boolean;
     canEnhance: boolean;
+    videoId: string;
+    onShare: () => void;
+    onFinish: () => void;
+    sharing: boolean;
     onStart: () => void;
     onCancel: () => void;
     onDismiss?: () => void;
@@ -434,60 +439,50 @@ function InlineAsrBar({
     state,
     enhanced,
     canEnhance,
+    videoId, onShare, onFinish, sharing,
     onStart,
     onCancel,
     onDismiss,
 }: InlineAsrBarProps) {
-    if (state.status === "running") {
-        return (
-            <div className="asr-bar" role="status" aria-live="polite">
-                <span>{state.progress.detail}</span>
-                <button
-                    type="button"
-                    className="inline-action"
-                    onClick={onCancel}
-                >
-                    Cancel
-                </button>
-            </div>
-        );
-    }
-    if (state.status === "error" && state.error) {
-        return (
-            <div className="asr-bar" role="status" aria-live="polite">
-                <span>{state.error}</span>
-                <button
-                    type="button"
-                    className="inline-action"
-                    onClick={onStart}
-                >
-                    Try again
-                </button>
-                {onDismiss ? (
-                    <button
-                        type="button"
-                        className="inline-action"
-                        onClick={onDismiss}
-                    >
-                        Dismiss
-                    </button>
-                ) : null}
-            </div>
-        );
-    }
-    if (enhanced || !canEnhance) {
-        return null;
-    }
+    const running = state.status === "running";
+    const error = state.status === "error";
+    const offerTab = canShareTab() && (!running || (!sharing && state.progress.stage === "fetching"));
+    if (enhanced && !running && !error) return null;
     return (
         <div className="asr-bar">
-            <button type="button" className="inline-action" onClick={onStart}>
-                Enhance transcript
-            </button>
+            <span role="status">{running ? state.progress.detail : state.error}</span>
+            {running ? (
+                <>
+                    {sharing && <button type="button" className="inline-action" onClick={onFinish}>
+                        Finish
+                    </button>}
+                    <button type="button" className="inline-action" onClick={onCancel}>Cancel</button>
+                </>
+            ) : canEnhance ? (
+                <button type="button" className="inline-action" onClick={onStart}>
+                    {error ? "Try again" : "Enhance transcript"}
+                </button>
+            ) : null}
+            {offerTab && (
+                <details className="tab-help">
+                    <summary className="inline-action">Transcribe a YouTube tab</summary>
+                    <p>
+                        <a className="inline-action" href={getWatchUrl(videoId)} target="_blank" rel="noreferrer">
+                            Open the video in a new tab
+                        </a> and pause at the start. Choose that tab with “Share tab audio” on,
+                        then play at 1×. Stop sharing when it ends. Only audio is processed, on this device.
+                    </p>
+                    <button type="button" className="pill-button" onClick={onShare}>Share tab audio</button>
+                </details>
+            )}
+            {error && !canShareTab() && <span>For tab audio, open this page in desktop Chrome or Edge.</span>}
+            {error && onDismiss && <button type="button" className="inline-action" onClick={onDismiss}>Dismiss</button>}
         </div>
     );
 }
 
 interface ErrorViewProps {
+    tabActions: Pick<InlineAsrBarProps, "onShare" | "onFinish" | "sharing">;
     videoId: string;
     source: VideoSource | null;
     reason: string;
@@ -502,6 +497,7 @@ interface ErrorViewProps {
 }
 
 function ErrorView({
+    tabActions,
     videoId,
     source,
     reason,
@@ -569,6 +565,8 @@ function ErrorView({
                         </div>
                         <InlineAsrBar
                             state={asrState}
+                            videoId={videoId}
+                            {...tabActions}
                             enhanced={false}
                             canEnhance={false}
                             onStart={onTranscribe}
@@ -640,7 +638,7 @@ export default function App() {
         () => (videoId ? createPlaybackController() : null),
         [videoId],
     );
-    const webGpuAvailable = useMemo(() => hasWebGpu(), []);
+    const [sharing, setSharing] = useState(false);
     const playerVideoId = localSource ? null : videoId;
 
     useLayoutEffect(() => {
@@ -652,7 +650,10 @@ export default function App() {
         const previous = sourceRef.current;
         baseCuesRef.current = null;
         enhancedCuesRef.current = [];
-        if (!base || base.length === 0 || !previous) {
+        if (!previous) return;
+        if (!base?.length) {
+            setSource({ ...previous, cues: null });
+            setStatus("error");
             return;
         }
         const restored: VideoSource = { ...previous, cues: [...base] };
@@ -677,12 +678,13 @@ export default function App() {
         [restoreBaseCues],
     );
 
-    const startTranscription = useCallback(() => {
+    const startTranscription = useCallback((shareTab = false) => {
         if (!playerVideoId || transcriptionRef.current) {
             return;
         }
         transcriptionRunRef.current += 1;
         const runId = transcriptionRunRef.current;
+        setSharing(shareTab);
         const currentCues = sourceRef.current?.cues ?? null;
         baseCuesRef.current = currentCues ? [...currentCues] : null;
         enhancedCuesRef.current = [];
@@ -702,6 +704,7 @@ export default function App() {
             setFatalError(null);
         };
         const handle = startBrowserTranscription({
+            shareTab,
             videoId: playerVideoId,
             onProgress: (progress) => {
                 if (!isCurrent()) {
@@ -735,6 +738,11 @@ export default function App() {
                 transcriptionRef.current = null;
                 baseCuesRef.current = null;
                 enhancedCuesRef.current = [];
+                if (shareTab) {
+                    // The user may stop at any point. Keep the merged text for this visit only.
+                    setAsrState(IDLE_ASR_STATE);
+                    return;
+                }
                 const previous =
                     sourceRef.current ?? createBareSource(playerVideoId);
                 const updated: VideoSource = {
@@ -1241,11 +1249,22 @@ export default function App() {
         "Couldn't read this video's transcript.";
     const canRetry = source ? source.isTranscriptErrorRetryable : true;
     const asrEnhanced = activeSource?.asrModelId === ASR_MODEL_ID;
+    const tabActions = {
+        sharing,
+        onShare: () => {
+            if (transcriptionRef.current) stopTranscription(true);
+            startTranscription(true);
+        },
+        onFinish: () => {
+            setSharing(false);
+            transcriptionRef.current?.finish();
+        },
+    };
     const showAsrStrip =
         playerVideoId !== null &&
         (asrState.status === "running" ||
             (asrState.status === "error" && asrState.error !== null) ||
-            (!asrEnhanced && webGpuAvailable));
+            !asrEnhanced);
 
     return (
         <>
@@ -1288,7 +1307,8 @@ export default function App() {
                     onRetry={retry}
                     onFile={handleFile}
                     onOpen={openVideo}
-                    onTranscribe={startTranscription}
+                    tabActions={tabActions}
+                    onTranscribe={() => startTranscription()}
                     onCancelTranscription={() => stopTranscription(true)}
                 />
             ) : null}
@@ -1336,8 +1356,10 @@ export default function App() {
                                         <InlineAsrBar
                                             state={asrState}
                                             enhanced={asrEnhanced}
-                                            canEnhance={webGpuAvailable}
-                                            onStart={startTranscription}
+                                            videoId={playerVideoId}
+                                            {...tabActions}
+                                            canEnhance
+                                            onStart={() => startTranscription()}
                                             onCancel={() =>
                                                 stopTranscription(true)
                                             }

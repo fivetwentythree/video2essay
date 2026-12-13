@@ -913,3 +913,12 @@ html[data-page-focused]::-webkit-scrollbar-thumb:active {
         animation: none;
     }
 }
+
+.asr-bar > span:empty { display: none; }
+.tab-help { text-align: center; }
+.tab-help summary { cursor: pointer; list-style: none; }
+.tab-help summary::-webkit-details-marker { display: none; }
+.tab-help[open] { flex-basis: 100%; }
+.tab-help p { margin: 8px auto 12px; max-width: 38ch; color: var(--ink); }
+.asr-bar .inline-action { color: var(--ink); min-height: 24px; }
+.tab-help summary { line-height: 24px; }

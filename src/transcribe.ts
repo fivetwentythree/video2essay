@@ -1,8 +1,10 @@
+import { captureTab } from "./tabAudio";
 import { fetchAndChunkVideoAudio } from "./audio";
 import type { AudioChunk } from "./audio";
 import type { Cue } from "./transcript";
 
 export type TranscriptionStage =
+    | "sharing"
     | "fetching"
     | "decoding"
     | "downloading"
@@ -19,6 +21,7 @@ export interface TranscriptionProgress {
 
 export interface TranscriptionHandle {
     cancel: () => void;
+    finish: () => void;
 }
 
 interface WorkerProgressMessage {
@@ -145,6 +148,7 @@ function describeError(error: unknown): string {
 
 export function startBrowserTranscription(options: {
     videoId: string;
+    shareTab?: boolean;
     onProgress: (progress: TranscriptionProgress) => void;
     onChunk: (
         cue: Cue | null,
@@ -165,6 +169,10 @@ export function startBrowserTranscription(options: {
         onCancel,
     } = options;
     const controller = new AbortController();
+    const finishSignal = new AbortController();
+    const queue: AudioChunk[] = [];
+    let busy = false;
+    let capturing = Boolean(options.shareTab);
     const runId = nextRunId;
     nextRunId += 1;
     const cues: Cue[] = [];
@@ -178,6 +186,7 @@ export function startBrowserTranscription(options: {
             return;
         }
         settled = true;
+        controller.abort();
         disposeWorker(worker, false);
         worker = null;
         onError(message);
@@ -223,7 +232,9 @@ export function startBrowserTranscription(options: {
                 );
                 break;
             case "done":
-                finish();
+                busy = false;
+                if (options.shareTab) drain();
+                else finish();
                 break;
             case "cancelled":
                 break;
@@ -247,6 +258,30 @@ export function startBrowserTranscription(options: {
         };
     };
 
+    const send = (chunks: AudioChunk[]) => {
+        worker ??= takeWorker();
+        attachWorker(worker);
+        busy = true;
+        const payload: WorkerStartMessage = {
+            type: "start", runId, chunks, preferWebGpu: hasWebGpu(),
+        };
+        worker.postMessage(payload, collectTransferables(chunks));
+    };
+
+    const sharingProgress = (detail: string) => onProgress({
+        stage: "sharing", progress: 0, detail, completedChunks: 0, totalChunks: 0,
+    });
+
+    const drain = () => {
+        if (settled || busy) return;
+        const next = queue.shift();
+        if (next) {
+            try { send([next]); }
+            catch (error) { fail(describeError(error)); }
+        } else if (!capturing) finish();
+        else sharingProgress("Listening to tab audio…");
+    };
+
     const run = async (): Promise<void> => {
         onProgress({
             stage: "fetching",
@@ -256,6 +291,20 @@ export function startBrowserTranscription(options: {
             totalChunks: 0,
         });
         try {
+            if (options.shareTab) {
+                sharingProgress("Choose the YouTube tab and share its audio.");
+                await captureTab(controller.signal, finishSignal.signal,
+                    sharingProgress,
+                    chunk => {
+                        durationS = chunk.endS;
+                        queue.push(chunk);
+                        drain();
+                    });
+                capturing = false;
+                if (!settled && busy) sharingProgress("Finishing transcript…");
+                drain();
+                return;
+            }
             const audio = await fetchAndChunkVideoAudio(
                 videoId,
                 controller.signal,
@@ -280,21 +329,13 @@ export function startBrowserTranscription(options: {
                 fail(NO_SPEECH_MESSAGE);
                 return;
             }
-            const activeWorker = takeWorker();
-            worker = activeWorker;
-            attachWorker(activeWorker);
-            const payload: WorkerStartMessage = {
-                type: "start",
-                runId,
-                chunks: audio.chunks,
-                preferWebGpu: hasWebGpu(),
-            };
-            activeWorker.postMessage(
-                payload,
-                collectTransferables(audio.chunks),
-            );
+            send(audio.chunks);
         } catch (error) {
             if (settled || cancelled) {
+                return;
+            }
+            if (options.shareTab && error instanceof DOMException && error.name === "NotAllowedError") {
+                cancel();
                 return;
             }
             fail(describeError(error));
@@ -320,5 +361,5 @@ export function startBrowserTranscription(options: {
     };
 
     void run();
-    return { cancel };
+    return { cancel, finish: () => finishSignal.abort() };
 }

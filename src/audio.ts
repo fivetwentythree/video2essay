@@ -298,7 +298,7 @@ async function fetchAudioBuffer(
     const timeout = createTimeoutSignal(signal, timeoutMs);
     try {
         const res = await fetch(url, { signal: timeout.signal });
-        if (!res.ok) {
+        if (!res.ok || /text\/|application\/json/i.test(res.headers.get("content-type") ?? "")) {
             throw new Error("Audio download failed.");
         }
         const buffer = await res.arrayBuffer();
@@ -442,16 +442,19 @@ export async function fetchAndChunkVideoAudio(
     if (signal.aborted) {
         throw new DOMException("Aborted", "AbortError");
     }
-    const buffer =
-        (await fetchPipedAudio(videoId, signal)) ??
-        (await fetchInvidiousAudio(videoId, signal));
-    if (signal.aborted) {
-        throw new DOMException("Aborted", "AbortError");
-    }
-    if (!buffer) {
-        throw new Error(
-            "Couldn't fetch audio for this video from the backup servers.",
-        );
+    const timeout = createTimeoutSignal(signal, ASR_AUDIO_FETCH_TIMEOUT_MS);
+    let buffer: ArrayBuffer;
+    try {
+        buffer = await Promise.any([fetchPipedAudio, fetchInvidiousAudio].map(async fetchAudio => {
+            const result = await fetchAudio(videoId, timeout.signal);
+            if (!result) throw new Error("No audio");
+            return result;
+        }));
+    } catch {
+        if (signal.aborted) throw new DOMException("Aborted", "AbortError");
+        throw new Error("Couldn’t download audio from YouTube.");
+    } finally {
+        timeout.dispose();
     }
     onStatus?.("Decoding audio…");
     const mono = await decodeToMono(buffer);
