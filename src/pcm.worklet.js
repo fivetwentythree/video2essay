@@ -4,12 +4,17 @@ class MonoCapture extends AudioWorkletProcessor {
         super();
         this.samples = new Float32Array(sampleRate);
         this.used = 0;
-        this.port.onmessage = () => {
+        this.finished = false;
+        this.port.onmessage = ({ data }) => {
+            if (data !== "flush" || this.finished) return;
+            this.finished = true;
             if (this.used) this.port.postMessage(this.samples.slice(0, this.used));
+            this.used = 0;
             this.port.postMessage(null);
         };
     }
     process(inputs) {
+        if (this.finished) return false;
         const mono = inputs[0]?.[0];
         if (!mono) return true;
         for (const sample of mono) {

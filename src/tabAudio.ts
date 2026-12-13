@@ -52,46 +52,58 @@ export async function captureTab(
                 }
             }
         };
-        await new Promise<void>((resolve, reject) => {
-            let ending = false;
-            const end = () => {
-                if (ending) return;
-                ending = true;
-                stop();
-                node.port.postMessage("flush");
-                // The audio thread can suspend when the shared tab closes.
-                timer = window.setTimeout(resolve, 500);
-            };
-            let timer: number | undefined;
-            const abort = () => resolve();
-            signal.addEventListener("abort", abort, { once: true });
-            finish.addEventListener("abort", end, { once: true });
-            tracks.forEach(track => track.addEventListener("ended", end, { once: true }));
-            node.onprocessorerror = () => reject(new Error("Tab audio stopped unexpectedly."));
-            node.port.onmessage = ({ data }: MessageEvent<Float32Array | null>) => {
-                if (!data) {
-                    window.clearTimeout(timer);
-                    resolve();
-                    return;
-                }
-                if (signal.aborted) return;
-                if (!started) {
-                    const first = data.findIndex(sample => Math.abs(sample) > 0.001);
-                    if (first < 0) return;
-                    started = true;
-                    onStatus("Receiving tab audio. Text appears after about 20 seconds or when you finish.");
-                    data = data.subarray(Math.max(0, first - 800));
-                }
-                const next = new Float32Array(pending.length + data.length);
-                next.set(pending);
-                next.set(data, pending.length);
-                pending = next;
-                if (pending.length > ASR_MAX_CHUNK_S * ASR_SAMPLE_RATE) flush(false);
-            };
-            if (finish.aborted || tracks.some(t => t.readyState === "ended")) end();
-            else onStatus("Play the video from the start at normal speed. Waiting for audio…");
-        });
-        node.port.close();
+        const listeners = new AbortController();
+        let timer: number | undefined;
+        try {
+            await new Promise<void>((resolve, reject) => {
+                let ending = false;
+                const end = () => {
+                    if (ending) return;
+                    ending = true;
+                    stop();
+                    node.port.postMessage("flush");
+                    // The audio thread can suspend when the shared tab closes.
+                    timer = window.setTimeout(resolve, 500);
+                };
+                const abort = () => resolve();
+                signal.addEventListener("abort", abort, { once: true, signal: listeners.signal });
+                finish.addEventListener("abort", end, { once: true, signal: listeners.signal });
+                tracks.forEach(track => track.addEventListener("ended", end, { once: true, signal: listeners.signal }));
+                node.onprocessorerror = () => reject(new Error("Tab audio stopped unexpectedly."));
+                node.port.onmessage = ({ data }: MessageEvent<Float32Array | null>) => {
+                    if (!data) {
+                        window.clearTimeout(timer);
+                        resolve();
+                        return;
+                    }
+                    if (signal.aborted) return;
+                    // A shared tab has no playback clock. Ignore time spent switching
+                    // tabs before Play, then preserve silence between spoken passages.
+                    if (!started) {
+                        const first = data.findIndex(sample => Math.abs(sample) > 0.001);
+                        if (first < 0) return;
+                        started = true;
+                        onStatus("Receiving tab audio. Text appears after about 20 seconds or when you finish.");
+                        data = data.subarray(Math.max(0, first - 800));
+                    }
+                    const next = new Float32Array(pending.length + data.length);
+                    next.set(pending);
+                    next.set(data, pending.length);
+                    pending = next;
+                    if (pending.length > ASR_MAX_CHUNK_S * ASR_SAMPLE_RATE) flush(false);
+                };
+                if (finish.aborted || tracks.some(t => t.readyState === "ended")) end();
+                else onStatus("Play the video from the start at normal speed. Waiting for audio…");
+            });
+        } finally {
+            listeners.abort();
+            window.clearTimeout(timer);
+            node.onprocessorerror = null;
+            node.port.onmessage = null;
+            node.port.close();
+            source.disconnect();
+            node.disconnect();
+        }
         if (!signal.aborted && !started) {
             throw new Error("No tab audio received. Unmute the video and share the tab with audio on.");
         }
