@@ -30,4 +30,4 @@ Vite uses relative asset paths so the site works under the repository's `/video2
 
 ## Captions
 
-Captions are fetched in the browser from public third-party providers and cached locally in IndexedDB. Provider availability and rate limits can affect automatic fetching. Local `.vtt` and `.srt` uploads are supported when captions cannot be fetched, and can also be used in the standalone reader. Text cleanup and paragraph breaking use deterministic rules.
+Captions are fetched in the browser from public third-party providers and cached locally in IndexedDB. Provider availability and rate limits can affect automatic fetching. Local `.vtt` and `.srt` uploads are available when captions cannot be fetched for a video. Text cleanup and paragraph breaking use deterministic rules.

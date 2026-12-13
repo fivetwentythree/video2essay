@@ -14,7 +14,6 @@ import {
     PAGE_SCROLL_FADE_HEIGHT_PX,
     PAGE_SCROLL_FADE_IDLE_DELAY_MS,
     SEEK_STEP_S,
-    VIDEO_ESSAY_SAMPLES,
 } from "./constants";
 import {
     createPlaybackController,
@@ -235,7 +234,7 @@ interface CaptionsFileButtonProps {
 
 function CaptionsFileButton({
     label,
-    className = "local-button",
+    className = "pill-button",
     onFile,
 }: CaptionsFileButtonProps) {
     const inputRef = useRef<HTMLInputElement | null>(null);
@@ -268,11 +267,9 @@ function CaptionsFileButton({
 
 interface LandingViewProps {
     onOpen: (videoId: string) => void;
-    onFile: (file: File) => void;
-    fileMessage: string | null;
 }
 
-function LandingView({ onOpen, onFile, fileMessage }: LandingViewProps) {
+function LandingView({ onOpen }: LandingViewProps) {
     return (
         <main id="main-content" tabIndex={-1} className="page landing">
             <h1 className="visually-hidden">Video to essay</h1>
@@ -282,45 +279,6 @@ function LandingView({ onOpen, onFile, fileMessage }: LandingViewProps) {
                 to jump there.
             </p>
             <UrlForm onOpen={onOpen} />
-            <section className="samples" aria-labelledby="samples-heading">
-                <h2 id="samples-heading">Or read one of these</h2>
-                <ul className="sample-list">
-                    {VIDEO_ESSAY_SAMPLES.map((sample) => (
-                        <li key={sample.videoId}>
-                            <a
-                                className="sample-link"
-                                href={`?v=${sample.videoId}`}
-                                onClick={(event) => {
-                                    event.preventDefault();
-                                    onOpen(sample.videoId);
-                                }}
-                            >
-                                <span className="sample-title">
-                                    {sample.title}
-                                </span>
-                                <span className="sample-speaker">
-                                    {sample.speaker}
-                                </span>
-                            </a>
-                        </li>
-                    ))}
-                </ul>
-            </section>
-            <div className="local-option">
-                <CaptionsFileButton
-                    label="Or open a local .vtt / .srt captions file"
-                    onFile={onFile}
-                />
-                {fileMessage ? (
-                    <p
-                        className="file-message"
-                        role="status"
-                        aria-live="polite"
-                    >
-                        {fileMessage}
-                    </p>
-                ) : null}
-            </div>
         </main>
     );
 }
@@ -956,11 +914,7 @@ export default function App() {
                 }}
             />
             {view === "landing" ? (
-                <LandingView
-                    onOpen={openVideo}
-                    onFile={handleFile}
-                    fileMessage={fileMessage}
-                />
+                <LandingView onOpen={openVideo} />
             ) : null}
             {view === "loading" && videoId ? (
                 <LoadingEssay videoId={videoId} backupStarted={backupStarted} />

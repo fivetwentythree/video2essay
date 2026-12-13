@@ -72,21 +72,3 @@ export const ESSAY_FOLLOW_SCROLL_COOLDOWN_MS = 700;
 
 export const PAGE_SCROLL_FADE_HEIGHT_PX = 48;
 export const PAGE_SCROLL_FADE_IDLE_DELAY_MS = 180;
-
-export const VIDEO_ESSAY_SAMPLES = [
-    {
-        videoId: "8pTEmbeENF4",
-        title: "The Future of Programming",
-        speaker: "Bret Victor",
-    },
-    {
-        videoId: "f-D4266zN_U",
-        title: "Mr. Amodei, tear down this wall",
-        speaker: "Dwarkesh Patel",
-    },
-    {
-        videoId: "UF8uR6Z6KLc",
-        title: "2005 Stanford Commencement Address",
-        speaker: "Steve Jobs",
-    },
-] as const;
