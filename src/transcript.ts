@@ -59,7 +59,6 @@ export interface VideoSource {
     durationS: number;
     cues: Cue[] | null;
     languageCode: string | null;
-    asrModelId?: string | null;
     transcriptError: string | null;
     isTranscriptErrorRetryable: boolean;
 }
@@ -536,16 +535,12 @@ async function fetchFromInvidiousMirror(
     }
 }
 
-export function getInvidiousOrigins(signal: AbortSignal): Promise<string[]> {
-    cachedInvidiousOrigins ??= loadInvidiousOrigins(signal);
-    return cachedInvidiousOrigins;
-}
-
 async function fetchFromInvidious(
     videoId: string,
     signal: AbortSignal,
 ): Promise<TranscriptResult> {
-    const origins = await getInvidiousOrigins(signal);
+    const origins = await (cachedInvidiousOrigins ??=
+        loadInvidiousOrigins(signal));
     let lastError: TranscriptResult = {
         cues: null,
         languageCode: null,
@@ -718,19 +713,16 @@ async function fetchFromPipedMirror(
     }
 }
 
-export function getPipedOrigins(signal: AbortSignal): Promise<string[]> {
-    cachedPipedOrigins ??= loadPipedOrigins(signal).catch(() => {
-        cachedPipedOrigins = null;
-        return [];
-    });
-    return cachedPipedOrigins;
-}
-
 async function fetchFromPiped(
     videoId: string,
     signal: AbortSignal,
 ): Promise<TranscriptResult> {
-    const origins = await getPipedOrigins(signal);
+    const origins = await (cachedPipedOrigins ??= loadPipedOrigins(signal).catch(
+        () => {
+            cachedPipedOrigins = null;
+            return [];
+        },
+    ));
     let lastError: TranscriptResult = {
         cues: null,
         languageCode: null,
@@ -858,6 +850,10 @@ export async function readCachedSource(
     const savedAtMs = Reflect.get(record, "savedAtMs");
     const source = Reflect.get(record, "source") as VideoSource | null;
     if (typeof savedAtMs !== "number" || !source || !source.cues?.length) {
+        return null;
+    }
+    // Refetch captions instead of reusing transcripts from the removed model.
+    if (Reflect.get(source, "asrModelId")) {
         return null;
     }
     if (Date.now() - savedAtMs > VIDEO_ESSAY_LOCAL_CACHE_MAX_AGE_MS) {
@@ -1104,21 +1100,4 @@ export function buildParagraphs(
             words: polishedWords,
         };
     });
-}
-
-export function mergeProgressiveCues(
-    existingCues: readonly Cue[] | null,
-    enhancedCues: readonly Cue[],
-    enhancedThroughS: number,
-): Cue[] {
-    const merged: Cue[] = [...enhancedCues];
-    if (existingCues) {
-        const cutoffS = Math.max(0, enhancedThroughS - 0.05);
-        for (const cue of existingCues) {
-            if (cue.startS >= cutoffS) {
-                merged.push(cue);
-            }
-        }
-    }
-    return merged.sort((a, b) => a.startS - b.startS);
 }
